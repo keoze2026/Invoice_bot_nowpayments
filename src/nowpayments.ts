@@ -3,40 +3,37 @@ import { Agent } from 'https';
 
 const keepAliveAgent = new Agent({ keepAlive: true, keepAliveMsecs: 30_000, maxSockets: 64 });
 
-export interface CreatePaymentInput {
+export interface CreateInvoiceInput {
   amount: number;
-  currency: string;           // pay currency, e.g. 'usdttrc20'
-  priceCurrency?: string;     // price currency, default 'usd'
+  priceCurrency?: string;     // fiat the price is quoted in, default 'usd'
+  payCurrency?: string;       // crypto the customer pays in, e.g. 'usdttrc20'
+                              // omit to let the customer pick on the hosted page
   description?: string;
   orderId?: string;
-  customerEmail?: string;
+  ipnCallbackUrl?: string;
+  successUrl?: string;
+  cancelUrl?: string;
 }
 
-export interface NowPaymentsPayment {
-  paymentId: string;
-  paymentStatus: string;
-  payAddress: string;
-  payCurrency: string;
-  payAmount: number;
+export interface NowPaymentsInvoice {
+  id: string;
+  invoiceUrl: string;
+  payCurrency: string | null;
   priceAmount: number;
   priceCurrency: string;
   orderId: string | null;
   orderDescription: string | null;
-  invoiceUrl: string;
   createdAt: string;
   updatedAt: string;
 }
 
-interface CreatePaymentResponse {
-  payment_id: string;
-  payment_status: string;
-  pay_address: string;
-  pay_currency: string;
-  pay_amount: number;
-  price_amount: number;
-  price_currency: string;
+interface CreateInvoiceResponse {
+  id: string;
   order_id: string | null;
   order_description: string | null;
+  price_amount: string | number;
+  price_currency: string;
+  pay_currency: string | null;
   invoice_url: string;
   created_at: string;
   updated_at: string;
@@ -70,19 +67,25 @@ export class NowPaymentsClient {
     });
   }
 
-  async createPayment(input: CreatePaymentInput): Promise<NowPaymentsPayment> {
+  /**
+   * Creates a hosted invoice and returns its checkout URL. The customer pays
+   * on NOWPayments' page — no account or login required on their side.
+   */
+  async createInvoice(input: CreateInvoiceInput): Promise<NowPaymentsInvoice> {
     const payload: Record<string, string | number> = {
       price_amount: formatAmount(input.amount),
       price_currency: input.priceCurrency ?? 'usd',
-      pay_currency: input.currency.toLowerCase(),
     };
 
+    if (input.payCurrency) payload.pay_currency = input.payCurrency.toLowerCase();
     if (input.description) payload.order_description = input.description;
     if (input.orderId) payload.order_id = input.orderId;
-    if (input.customerEmail) payload.customer_email = input.customerEmail;
+    if (input.ipnCallbackUrl) payload.ipn_callback_url = input.ipnCallbackUrl;
+    if (input.successUrl) payload.success_url = input.successUrl;
+    if (input.cancelUrl) payload.cancel_url = input.cancelUrl;
 
-    const { data, status } = await this.http.post<CreatePaymentResponse>(
-      '/payment',
+    const { data, status } = await this.http.post<CreateInvoiceResponse>(
+      '/invoice',
       payload,
       { validateStatus: () => true },
     );
@@ -93,25 +96,28 @@ export class NowPaymentsClient {
     }
 
     return {
-      paymentId: data.payment_id,
-      paymentStatus: data.payment_status,
-      payAddress: data.pay_address,
+      id: data.id,
+      invoiceUrl: data.invoice_url ?? `https://nowpayments.io/payment/?iid=${data.id}`,
       payCurrency: data.pay_currency,
-      payAmount: data.pay_amount,
-      priceAmount: data.price_amount,
+      priceAmount: Number(data.price_amount),
       priceCurrency: data.price_currency,
       orderId: data.order_id,
       orderDescription: data.order_description,
-      invoiceUrl: data.invoice_url ?? `https://nowpayments.io/payment/?iid=${data.payment_id}`,
       createdAt: data.created_at,
       updatedAt: data.updated_at,
     };
   }
 
-  /** Returns available currency codes (useful for validating NOWPAYMENTS_CURRENCY) */
+  /** Returns available pay-currency codes (useful for validating NOWPAYMENTS_CURRENCY). */
   async getCurrencies(): Promise<string[]> {
     const { data } = await this.http.get<{ currencies: string[] }>('/currencies');
     return data.currencies ?? [];
+  }
+
+  /** Lightweight health check — returns true when the API reports OK. */
+  async getStatus(): Promise<boolean> {
+    const { data } = await this.http.get<{ message: string }>('/status');
+    return data.message === 'OK';
   }
 }
 

@@ -2,7 +2,7 @@ import 'dotenv/config';
 import { randomBytes } from 'crypto';
 import { Agent } from 'https';
 import { Context, Telegraf } from 'telegraf';
-import { NowPaymentsClient, NowPaymentsError, NowPaymentsPayment } from './nowpayments';
+import { NowPaymentsClient, NowPaymentsError, NowPaymentsInvoice } from './nowpayments';
 
 const {
   TELEGRAM_BOT_TOKEN,
@@ -11,9 +11,21 @@ const {
   NOWPAYMENTS_CURRENCY = 'usdttrc20',
   NOWPAYMENTS_CURRENCY_DISPLAY,
   NOWPAYMENTS_PRICE_CURRENCY = 'usd',
-  NOWPAYMENTS_DEFAULT_DESCRIPTION = 'Telegram bot payment',
+  NOWPAYMENTS_DEFAULT_DESCRIPTION = 'New Invoice',
   NOWPAYMENTS_API_URL = 'https://api.nowpayments.io/v1',
+  NOWPAYMENTS_IPN_CALLBACK_URL,
+  NOWPAYMENTS_SUCCESS_URL,
+  RATE_LIMIT_MAX: RATE_LIMIT_MAX_ENV,
+  RATE_LIMIT_WINDOW_SECONDS: RATE_LIMIT_WINDOW_SECONDS_ENV,
+  INTENT_TTL_MINUTES: INTENT_TTL_MINUTES_ENV,
 } = process.env;
+
+/** Reads a positive-number env var, falling back to `fallback` when unset/invalid. */
+function envNumber(value: string | undefined, fallback: number): number {
+  if (value === undefined) return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : fallback;
+}
 
 const adminIds = new Set(
   TELEGRAM_ADMIN_IDS.split(',')
@@ -26,39 +38,48 @@ const adminIds = new Set(
 if (!TELEGRAM_BOT_TOKEN) throw new Error('TELEGRAM_BOT_TOKEN is required');
 if (!NOWPAYMENTS_API_KEY) throw new Error('NOWPAYMENTS_API_KEY is required');
 
+const priceCurrency = NOWPAYMENTS_PRICE_CURRENCY.trim().toLowerCase() || 'usd';
+
 const currencies = NOWPAYMENTS_CURRENCY.split(',')
   .map((s) => s.trim().toLowerCase())
   .filter(Boolean);
 if (currencies.length === 0) throw new Error('NOWPAYMENTS_CURRENCY must list at least one code');
 
+// Friendly labels for the crypto tickers NOWPayments uses as pay currencies.
 const CURRENCY_LABELS: Record<string, string> = {
   usdttrc20: 'USDT (TRC-20)',
   usdterc20: 'USDT (ERC-20)',
   usdtbsc: 'USDT (BEP-20)',
-  usdcsol: 'USDC (Solana)',
+  usdtsol: 'USDT (Solana)',
   usdcerc20: 'USDC (ERC-20)',
+  usdcbsc: 'USDC (BEP-20)',
+  usdcsol: 'USDC (Solana)',
   btc: 'Bitcoin',
   eth: 'Ethereum',
-  bnb: 'BNB',
-  sol: 'Solana',
   ltc: 'Litecoin',
-  xrp: 'XRP',
+  sol: 'Solana',
   trx: 'TRON',
+  ton: 'Toncoin',
+  xrp: 'XRP',
+  doge: 'Dogecoin',
+  bnbbsc: 'BNB (BEP-20)',
 };
 
 function currencyLabel(code: string): string {
   if (currencies.length === 1 && NOWPAYMENTS_CURRENCY_DISPLAY) return NOWPAYMENTS_CURRENCY_DISPLAY;
-  return CURRENCY_LABELS[code.toLowerCase()] ?? code.toUpperCase();
+  return CURRENCY_LABELS[code] ?? code.toUpperCase();
 }
 
 const nowpayments = new NowPaymentsClient(NOWPAYMENTS_API_KEY, NOWPAYMENTS_API_URL);
 
+// Reuse connections to the Telegram Bot API so we skip the TLS handshake on
+// every getUpdates/sendMessage/editMessageText call.
 const telegramAgent = new Agent({ keepAlive: true, keepAliveMsecs: 30_000, maxSockets: 64 });
 const bot = new Telegraf(TELEGRAM_BOT_TOKEN, { telegram: { agent: telegramAgent } });
 
-// ── Rate Limiting ────────────────────────────────────────────
-const RATE_LIMIT_MAX = 20;
-const RATE_LIMIT_WINDOW_MS = 60_000;
+// ── Rate Limiting ───────────────────────────────────────────
+const RATE_LIMIT_MAX = envNumber(RATE_LIMIT_MAX_ENV, 20);                     // max requests allowed
+const RATE_LIMIT_WINDOW_MS = envNumber(RATE_LIMIT_WINDOW_SECONDS_ENV, 60) * 1000; // per window
 
 interface RateEntry {
   count: number;
@@ -71,6 +92,7 @@ function isRateLimited(userId: number): boolean {
   const entry = rateLimitMap.get(userId);
 
   if (!entry || now - entry.windowStart > RATE_LIMIT_WINDOW_MS) {
+    // First request or window has expired → reset
     rateLimitMap.set(userId, { count: 1, windowStart: now });
     return false;
   }
@@ -81,6 +103,7 @@ function isRateLimited(userId: number): boolean {
   return false;
 }
 
+// Clean up old entries every 5 minutes to prevent memory leaks
 setInterval(() => {
   const now = Date.now();
   for (const [id, entry] of rateLimitMap) {
@@ -89,7 +112,7 @@ setInterval(() => {
     }
   }
 }, 5 * 60_000).unref();
-// ── End Rate Limiting ────────────────────────────────────────
+// ── End Rate Limiting ───────────────────────────────────────
 
 let isPaused = false;
 const isAdmin = (userId?: number) => !!userId && adminIds.has(userId);
@@ -102,7 +125,7 @@ interface PendingIntent {
   createdAt: number;
 }
 const pendingIntents = new Map<string, PendingIntent>();
-const INTENT_TTL_MS = 10 * 60 * 1000;
+const INTENT_TTL_MS = envNumber(INTENT_TTL_MINUTES_ENV, 10) * 60 * 1000;
 
 function newIntent(
   userId: number,
@@ -144,7 +167,7 @@ const methodsList = currencies.map(currencyLabel).join(', ');
 const WELCOME_MESSAGE = [
   `<b>Welcome${'${name}' /* placeholder, replaced per-user */}</b>`,
   '',
-  `I generate payment links — no login required. Accepted methods: ${'${methods}'}.`,
+  `I generate crypto payment links — no login required. Accepted methods: ${'${methods}'}.`,
   '',
   '<b>How to use</b>',
   '<code>/pay &lt;amount&gt; [description]</code>',
@@ -196,12 +219,14 @@ bot.command('pay', async (ctx) => {
   const userId = ctx.from?.id;
   if (!userId) return;
 
+  // ── Rate limit check ──────────────────────────────────
   if (isRateLimited(userId)) {
     await ctx.reply(
       '⚠️ You are sending too many requests.\nPlease wait a moment before trying again.',
     );
     return;
   }
+  // ──────────────────────────────────────────────────────
 
   const raw = ctx.message.text.replace(/^\/pay(@\w+)?\s*/i, '').trim();
   if (!raw) {
@@ -226,7 +251,7 @@ bot.command('pay', async (ctx) => {
 
   const intentId = newIntent(userId, amount, apiDescription, userDescription);
   await ctx.reply(
-    `Choose a payment method for <b>${formatAmountDisplay(amount)} ${escapeHtml(NOWPAYMENTS_PRICE_CURRENCY.toUpperCase())}</b>:`,
+    `Choose a payment method for <b>${formatAmountDisplay(amount)} ${escapeHtml(priceCurrency.toUpperCase())}</b>:`,
     {
       parse_mode: 'HTML',
       reply_markup: {
@@ -245,6 +270,8 @@ bot.on('callback_query', async (ctx) => {
     return;
   }
 
+  // Dismiss the loading spinner without blocking — this round-trip runs
+  // concurrently with the invoice creation below instead of in front of it.
   const ack = ctx.answerCbQuery().catch(() => {});
 
   if (isPaused) {
@@ -268,14 +295,16 @@ bot.on('callback_query', async (ctx) => {
   }
 
   try {
-    const payment = await nowpayments.createPayment({
+    const invoice = await nowpayments.createInvoice({
       amount: intent.amount,
-      currency,
-      priceCurrency: NOWPAYMENTS_PRICE_CURRENCY,
+      priceCurrency,
+      payCurrency: currency,
       description: intent.description,
-      orderId: String(userId),
+      orderId: `tg-${userId}-${intentId}`,
+      ipnCallbackUrl: NOWPAYMENTS_IPN_CALLBACK_URL,
+      successUrl: NOWPAYMENTS_SUCCESS_URL,
     });
-    await ctx.editMessageText(buildInvoiceMessage(payment, currency, intent.displayDescription), {
+    await ctx.editMessageText(buildInvoiceMessage(invoice, currency, intent.displayDescription), {
       parse_mode: 'HTML',
       link_preview_options: { is_disabled: true },
     });
@@ -285,7 +314,7 @@ bot.on('callback_query', async (ctx) => {
       await ctx.editMessageText(`The payment provider rejected the invoice:\n${err.message}`);
       return;
     }
-    console.error('createPayment failed', err);
+    console.error('createInvoice failed', err);
     await ctx.editMessageText('Could not create the invoice. Please try again later.');
   }
 });
@@ -298,14 +327,16 @@ async function createAndReply(
   displayDescription: string,
 ): Promise<void> {
   try {
-    const payment = await nowpayments.createPayment({
+    const invoice = await nowpayments.createInvoice({
       amount,
-      currency,
-      priceCurrency: NOWPAYMENTS_PRICE_CURRENCY,
+      priceCurrency,
+      payCurrency: currency,
       description,
-      orderId: String(ctx.from?.id ?? ''),
+      orderId: `tg-${ctx.from?.id ?? 'anon'}-${randomBytes(4).toString('hex')}`,
+      ipnCallbackUrl: NOWPAYMENTS_IPN_CALLBACK_URL,
+      successUrl: NOWPAYMENTS_SUCCESS_URL,
     });
-    await ctx.reply(buildInvoiceMessage(payment, currency, displayDescription), {
+    await ctx.reply(buildInvoiceMessage(invoice, currency, displayDescription), {
       parse_mode: 'HTML',
       link_preview_options: { is_disabled: true },
     });
@@ -314,31 +345,31 @@ async function createAndReply(
       await ctx.reply(`The payment provider rejected the invoice:\n${err.message}`);
       return;
     }
-    console.error('createPayment failed', err);
+    console.error('createInvoice failed', err);
     await ctx.reply('Could not create the invoice. Please try again later.');
   }
 }
 
 function buildInvoiceMessage(
-  payment: NowPaymentsPayment,
+  invoice: NowPaymentsInvoice,
   currency: string,
   displayDescription: string,
 ): string {
+  const description =
+    displayDescription || invoice.orderDescription || NOWPAYMENTS_DEFAULT_DESCRIPTION;
   return [
     '<b>New invoice!</b>',
     '',
-    `<b>ID:</b> ${escapeHtml(payment.paymentId)}`,
-    `<b>Status:</b> ${escapeHtml(payment.paymentStatus)}`,
-    `<b>Price:</b> ${formatAmountDisplay(payment.priceAmount)} ${escapeHtml(payment.priceCurrency.toUpperCase())}`,
-    `<b>Pay:</b> ${payment.payAmount} ${escapeHtml(currencyLabel(currency))}`,
-    `<b>Address:</b> <code>${escapeHtml(payment.payAddress)}</code>`,
-    `<b>Description:</b> ${escapeHtml(displayDescription || NOWPAYMENTS_DEFAULT_DESCRIPTION)}`,
-    `<b>Payment Link:</b> <a href="${escapeHtml(payment.invoiceUrl)}">${escapeHtml(payment.invoiceUrl)}</a>`,
+    `<b>Invoice ID:</b> ${escapeHtml(invoice.id)}`,
+    `<b>Amount:</b> ${formatAmountDisplay(invoice.priceAmount)} ${escapeHtml(invoice.priceCurrency.toUpperCase())}`,
+    `<b>Pay with:</b> ${escapeHtml(currencyLabel(currency))}`,
+    `<b>Description:</b> ${escapeHtml(description)}`,
+    `<b>Payment Link:</b> <a href="${escapeHtml(invoice.invoiceUrl)}">${escapeHtml(invoice.invoiceUrl)}</a>`,
   ].join('\n');
 }
 
 function escapeHtml(value: string): string {
-  return String(value)
+  return value
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
