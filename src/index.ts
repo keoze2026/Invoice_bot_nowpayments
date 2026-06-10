@@ -11,10 +11,10 @@ const {
   NOWPAYMENTS_CURRENCY = 'usdttrc20',
   NOWPAYMENTS_CURRENCY_DISPLAY,
   NOWPAYMENTS_PRICE_CURRENCY = 'usd',
-  NOWPAYMENTS_DEFAULT_DESCRIPTION = 'New Invoice',
   NOWPAYMENTS_API_URL = 'https://api.nowpayments.io/v1',
   NOWPAYMENTS_IPN_CALLBACK_URL,
   NOWPAYMENTS_SUCCESS_URL,
+  MIN_PAYMENT_AMOUNT: MIN_PAYMENT_AMOUNT_ENV,
   RATE_LIMIT_MAX: RATE_LIMIT_MAX_ENV,
   RATE_LIMIT_WINDOW_SECONDS: RATE_LIMIT_WINDOW_SECONDS_ENV,
   INTENT_TTL_MINUTES: INTENT_TTL_MINUTES_ENV,
@@ -39,6 +39,9 @@ if (!TELEGRAM_BOT_TOKEN) throw new Error('TELEGRAM_BOT_TOKEN is required');
 if (!NOWPAYMENTS_API_KEY) throw new Error('NOWPAYMENTS_API_KEY is required');
 
 const priceCurrency = NOWPAYMENTS_PRICE_CURRENCY.trim().toLowerCase() || 'usd';
+
+// Minimum invoice amount, quoted in the price currency (default 15).
+const minAmount = envNumber(MIN_PAYMENT_AMOUNT_ENV, 15);
 
 const currencies = NOWPAYMENTS_CURRENCY.split(',')
   .map((s) => s.trim().toLowerCase())
@@ -237,19 +240,27 @@ bot.command('pay', async (ctx) => {
   const [amountStr, ...descParts] = raw.split(/\s+/);
   const amount = Number(amountStr.replace(',', '.'));
   if (!Number.isFinite(amount) || amount <= 0) {
-    await ctx.reply(`"${amountStr}" is not a valid amount. Example: /pay 10`);
+    await ctx.reply(`"${amountStr}" is not a valid amount. Example: /pay ${formatAmountDisplay(minAmount)}`);
     return;
   }
 
+  if (amount < minAmount) {
+    await ctx.reply(
+      `The minimum amount is ${formatAmountDisplay(minAmount)} ${priceCurrency.toUpperCase()}. ` +
+        `Example: /pay ${formatAmountDisplay(minAmount)}`,
+    );
+    return;
+  }
+
+  // Blank unless the user typed their own description — no default is sent.
   const userDescription = descParts.join(' ').slice(0, 150);
-  const apiDescription = userDescription || NOWPAYMENTS_DEFAULT_DESCRIPTION;
 
   if (currencies.length === 1) {
-    await createAndReply(ctx, currencies[0], amount, apiDescription, userDescription);
+    await createAndReply(ctx, currencies[0], amount, userDescription, userDescription);
     return;
   }
 
-  const intentId = newIntent(userId, amount, apiDescription, userDescription);
+  const intentId = newIntent(userId, amount, userDescription, userDescription);
   await ctx.reply(
     `Choose a payment method for <b>${formatAmountDisplay(amount)} ${escapeHtml(priceCurrency.toUpperCase())}</b>:`,
     {
@@ -355,17 +366,20 @@ function buildInvoiceMessage(
   currency: string,
   displayDescription: string,
 ): string {
-  const description =
-    displayDescription || invoice.orderDescription || NOWPAYMENTS_DEFAULT_DESCRIPTION;
-  return [
+  const description = (displayDescription || invoice.orderDescription || '').trim();
+  const lines = [
     '<b>New invoice!</b>',
     '',
-    `<b>Invoice ID:</b> ${escapeHtml(invoice.id)}`,
+    `<b>Invoice ID:</b> ${escapeHtml(`${dateStamp()}-${invoice.id}`)}`,
     `<b>Amount:</b> ${formatAmountDisplay(invoice.priceAmount)} ${escapeHtml(invoice.priceCurrency.toUpperCase())}`,
     `<b>Pay with:</b> ${escapeHtml(currencyLabel(currency))}`,
-    `<b>Description:</b> ${escapeHtml(description)}`,
+  ];
+  // Only show a description when the user actually provided one.
+  if (description) lines.push(`<b>Description:</b> ${escapeHtml(description)}`);
+  lines.push(
     `<b>Payment Link:</b> <a href="${escapeHtml(invoice.invoiceUrl)}">${escapeHtml(invoice.invoiceUrl)}</a>`,
-  ].join('\n');
+  );
+  return lines.join('\n');
 }
 
 function escapeHtml(value: string): string {
@@ -374,6 +388,22 @@ function escapeHtml(value: string): string {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+// Date prefix for payment IDs, formatted YYMMDD (e.g. 260610 for 2026-06-10),
+// pinned to New York time so it stays consistent regardless of the host's
+// timezone (Intl handles EST/EDT daylight-saving shifts automatically).
+const nyDateFormatter = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  year: '2-digit',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+function dateStamp(d = new Date()): string {
+  const parts = nyDateFormatter.formatToParts(d);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '';
+  return `${get('year')}${get('month')}${get('day')}`;
 }
 
 function formatAmountDisplay(amount: number): string {
@@ -395,8 +425,40 @@ bot.command('stop', async (ctx) => {
   await ctx.reply('Bot paused. Send /start to resume.');
 });
 
-bot.launch({ allowedUpdates: ['message', 'callback_query'] });
-console.log('Bot started');
+// Catch any error thrown inside an update handler so a single bad update
+// (network blip, malformed message, Telegram 4xx) is logged instead of
+// bubbling up and crashing the process. The bot keeps polling.
+bot.catch((err, ctx) => {
+  console.error(`Handler error for update ${ctx.update.update_id}:`, err);
+});
 
+// Last-resort guards: keep the process alive through unexpected errors so the
+// bot stays online unless an admin runs /stop (or the host stops it).
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled promise rejection:', reason);
+});
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught exception:', err);
+});
+
+// Launch with automatic retry. If the initial connection to Telegram fails
+// (e.g. transient DNS/network error at boot), retry with backoff instead of
+// exiting, so the bot comes up on its own once the network recovers. In
+// long-polling mode launch()'s promise stays pending until the bot stops, so
+// the onLaunch callback — not an await — is what signals a successful start.
+function launchWithRetry(attempt = 1): void {
+  bot
+    .launch({ allowedUpdates: ['message', 'callback_query'] }, () => {
+      console.log('Bot started');
+    })
+    .catch((err) => {
+      const delayMs = Math.min(30_000, 1_000 * 2 ** attempt);
+      console.error(`Launch failed (attempt ${attempt}), retrying in ${delayMs / 1000}s:`, err);
+      setTimeout(() => launchWithRetry(attempt + 1), delayMs).unref();
+    });
+}
+launchWithRetry();
+
+// Graceful shutdown only on real OS stop signals — not on errors.
 process.once('SIGINT', () => bot.stop('SIGINT'));
 process.once('SIGTERM', () => bot.stop('SIGTERM'));
